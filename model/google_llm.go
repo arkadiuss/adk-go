@@ -28,20 +28,6 @@ const (
 	EnvGoogleAPIKey = "GOOGLE_API_KEY"
 )
 
-// Gemini represents a Google Gemini Large Language Model.
-type Gemini struct {
-	genAIClient *genai.Client
-	// modelName represents the specific LLM model name.
-	modelName string
-	// logger is the logger used for logging.
-	logger *slog.Logger
-
-	// allow Gemini to retry failed responses.
-	retry *backoff.ExponentialBackOff
-}
-
-var _ types.Model = (*Gemini)(nil)
-
 // GeminiOption is a function that modifies the [Gemini] model.
 type GeminiOption func(*Gemini)
 
@@ -52,52 +38,99 @@ func WithRetry(retry *backoff.ExponentialBackOff) GeminiOption {
 	}
 }
 
+// WithGenAIClient injects a pre-configured Google GenAI client.
+// If provided, NewGemini will use this client instead of constructing one
+// from apiKey/environment variables.
+func WithGenAIClient(client *genai.Client) GeminiOption {
+	return func(m *Gemini) {
+		m.genAIClient = client
+	}
+}
+
+// WithAPIKey sets the API key for the Gemini model.
+// If not provided, the model will use the GOOGLE_API_KEY environment variable.
+func WithAPIKey(apiKey string) GeminiOption {
+	return func(m *Gemini) {
+		// Store API key in a field for later use
+		if m.apiKey == "" {
+			m.apiKey = apiKey
+		}
+	}
+}
+
+// Gemini represents a Google Gemini Large Language Model.
+type Gemini struct {
+	genAIClient *genai.Client
+	// modelName represents the specific LLM model name.
+	modelName string
+	// logger is the logger used for logging.
+	logger *slog.Logger
+	// apiKey stores the API key if provided via option
+	apiKey string
+
+	// allow Gemini to retry failed responses.
+	retry *backoff.ExponentialBackOff
+}
+
+var _ types.Model = (*Gemini)(nil)
+
 // NewGemini creates a new [Gemini] instance.
-func NewGemini(ctx context.Context, apiKey, modelName string, opts ...GeminiOption) (*Gemini, error) {
+func NewGemini(ctx context.Context, modelName string, opts ...GeminiOption) (*Gemini, error) {
 	// Use default model if none provided
 	if modelName == "" {
 		modelName = GeminiLLMDefaultModel
 	}
 
-	// Check API key and use [EnvGoogleAPIKey] environment variable if not provided
-	if apiKey == "" {
-		envApiKey := os.Getenv(EnvGoogleAPIKey)
-		if envApiKey == "" {
-			return nil, fmt.Errorf("either apiKey arg or %q environment variable must bu set", EnvGoogleAPIKey)
-		}
-		apiKey = envApiKey
-	}
-
-	frameworkLabel := fmt.Sprintf("go-a2a/adk-go/%s", adk.Version)
-	languageLabel := fmt.Sprintf("go/%s", runtime.Version())
-	versionHeaderValue := frameworkLabel + " " + languageLabel
-
-	clintConfig := &genai.ClientConfig{
-		APIKey: apiKey,
-		HTTPOptions: genai.HTTPOptions{
-			Headers: make(http.Header),
-		},
-	}
-	clintConfig.HTTPOptions.Headers.Set(`x-goog-api-client`, versionHeaderValue)
-	clintConfig.HTTPOptions.Headers.Set(`user-agent`, versionHeaderValue)
-
-	// Create GenAI client
-	genAIClient, err := genai.NewClient(ctx, clintConfig)
-	if err != nil {
-		return nil, fmt.Errorf("create genai client: %w", err)
-	}
-
+	// Initialize with defaults and apply options first (builder-style)
 	gemini := &Gemini{
-		genAIClient: genAIClient,
-		modelName:   modelName,
-		logger:      slog.Default(),
-		retry:       &backoff.ExponentialBackOff{},
+		modelName: modelName,
+		logger:    slog.Default(),
+		retry:     &backoff.ExponentialBackOff{},
 	}
 	for _, opt := range opts {
 		opt(gemini)
 	}
 
+	// If a client wasn't injected, construct one from apiKey/env
+	if gemini.genAIClient == nil {
+		// Check API key and use [EnvGoogleAPIKey] environment variable if not provided
+		if gemini.apiKey == "" {
+			envApiKey := os.Getenv(EnvGoogleAPIKey)
+			if envApiKey == "" {
+				return nil, fmt.Errorf("either WithAPIKey option or %q environment variable must be set", EnvGoogleAPIKey)
+			}
+			gemini.apiKey = envApiKey
+		}
+
+		frameworkLabel := fmt.Sprintf("go-a2a/adk-go/%s", adk.Version)
+		languageLabel := fmt.Sprintf("go/%s", runtime.Version())
+		versionHeaderValue := frameworkLabel + " " + languageLabel
+
+		clintConfig := &genai.ClientConfig{
+			APIKey: gemini.apiKey,
+			HTTPOptions: genai.HTTPOptions{
+				Headers: make(http.Header),
+			},
+		}
+		clintConfig.HTTPOptions.Headers.Set(`x-goog-api-client`, versionHeaderValue)
+		clintConfig.HTTPOptions.Headers.Set(`user-agent`, versionHeaderValue)
+
+		// Create GenAI client
+		genAIClient, err := genai.NewClient(ctx, clintConfig)
+		if err != nil {
+			return nil, fmt.Errorf("create genai client: %w", err)
+		}
+		gemini.genAIClient = genAIClient
+	}
+
 	return gemini, nil
+}
+
+// NewGeminiFromClient constructs a Gemini model using a pre-configured client.
+func NewGeminiFromClient(ctx context.Context, client *genai.Client, modelName string, opts ...GeminiOption) (*Gemini, error) {
+	// Ensure the provided client is used
+	opts = append([]GeminiOption{WithGenAIClient(client)}, opts...)
+	return NewGemini(ctx, modelName, opts...)
 }
 
 // Name returns the name of the [Gemini] model.
